@@ -69,6 +69,9 @@ where
     pub(crate) num_vars: usize,
     pub(crate) is_base: bool,
     pub(crate) num_polys: usize,
+    /// Cached Merkle root hash, populated when the tree is dropped to save memory.
+    /// When set, `to_commitment()` and `get_root_ref()` use this instead of the tree.
+    pub(crate) cached_root: Option<H::Digest>,
 }
 
 impl<E: ExtensionField, H: MerkleHasher<E>> BasefoldCommitmentWithWitness<E, H>
@@ -76,8 +79,13 @@ where
     E::BaseField: Serialize + DeserializeOwned,
 {
     pub fn to_commitment(&self) -> BasefoldCommitment<H::Digest> {
+        let root = if let Some(ref cached) = self.cached_root {
+            cached.clone()
+        } else {
+            self.codeword_tree.root()
+        };
         BasefoldCommitment::new(
-            self.codeword_tree.root(),
+            root,
             self.num_vars,
             self.is_base,
             self.num_polys,
@@ -89,11 +97,24 @@ where
     }
 
     pub fn get_root_ref(&self) -> &<H as MerkleHasher<E>>::Digest {
-        self.codeword_tree.root_ref()
+        if let Some(ref cached) = self.cached_root {
+            cached
+        } else {
+            self.codeword_tree.root_ref()
+        }
     }
 
     pub fn get_root_as(&self) -> <H as MerkleHasher<E>>::Digest {
         self.get_root_ref().clone()
+    }
+
+    /// Drop the Merkle tree and codeword to free memory, caching the root hash.
+    /// The polynomial evaluations are preserved for later re-commitment.
+    /// After calling this, `to_commitment()` still works (returns cached root),
+    /// but tree-dependent operations (codewords, queries) will fail until re-committed.
+    pub fn drop_tree_keep_evals(&mut self) {
+        self.cached_root = Some(self.codeword_tree.root());
+        self.codeword_tree = MerkleTree::default();
     }
 
     pub fn get_codewords(&self) -> &Vec<FieldType<E>> {

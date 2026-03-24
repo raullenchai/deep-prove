@@ -250,7 +250,8 @@ where
             .map(|evaluations| {
                 let mle =
                     DenseMultilinearExtension::<E>::from_evaluations_slice(num_vars, evaluations);
-                let commit = ctx.commitment_ctx.commit(&mle)?;
+                let mut commit = ctx.commitment_ctx.commit(&mle)?;
+                PCS::drop_commitment_tree(&mut commit);
                 Ok((commit, mle))
             })
             .collect::<Result<Vec<_>, anyhow::Error>>()?;

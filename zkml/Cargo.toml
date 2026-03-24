@@ -22,6 +22,7 @@ default = []
 # Capture layers' quatization outputs for regression tests
 capture-layers-quant = ["dep:sha2"]
 mem-track = ["utils/mem-track"]
+high-memory = ["mpcs/high-memory"]
 
 [dependencies]
 anyhow.workspace = true

@@ -19,7 +19,7 @@ use crate::{
     Claim, Context, Element,
     iop::ChallengeStorage,
     layers::{
-        activation::{GELUQuantData, Relu},
+        activation::{GELUQuantData, LeakyRelu, Relu},
         provable::{NodeId, ProvableOp},
         transformer::{
             layernorm::{LAYERNORM_OUTPUT_SCALE_FACTOR, LAYERNORM_SCALE_FACTOR},
@@ -55,6 +55,8 @@ type LookupAndColumns<BaseField> = (Vec<Element>, (Vec<BaseField>, Vec<BaseField
 pub enum TableType {
     /// Table used for the Relu activation function
     Relu,
+    /// Table used for the LeakyRelu activation function
+    LeakyRelu(LeakyRelu),
     /// Table used for the GELU activation function
     GELU(GELUQuantData),
     /// Table used for range checking (its size is determined by the quantisation bit size)
@@ -197,6 +199,24 @@ impl TableType {
                     .unzip();
                 (comb, vec![col_one, col_two])
             }
+            TableType::LeakyRelu(lr) => {
+                #[allow(clippy::type_complexity)]
+                let (comb, (col_one, col_two)): (
+                    Vec<Element>,
+                    (Vec<E::BaseField>, Vec<E::BaseField>),
+                ) = (*quantization::MIN - 1..=*quantization::MAX)
+                    .map(|i| {
+                        let out = lr.apply_element(i);
+                        let i_field: E = i.to_field();
+                        let out_field: E = out.to_field();
+                        (
+                            i + out * column_separator,
+                            (i_field.as_bases()[0], out_field.as_bases()[0]),
+                        )
+                    })
+                    .unzip();
+                (comb, vec![col_one, col_two])
+            }
             TableType::Range => {
                 let (element_out, field): (Vec<Element>, Vec<E::BaseField>) = (0..1
                     << *quantization::BIT_LEN)
@@ -298,6 +318,7 @@ impl TableType {
     pub fn name(&self) -> String {
         match self {
             TableType::Relu => "Relu".to_string(),
+            TableType::LeakyRelu(_) => "LeakyRelu".to_string(),
             TableType::GELU(_) => "GELU".to_string(),
             TableType::Range => "Range".to_string(),
             TableType::Clamping(size) => format!("Clamping: {size}"),
@@ -360,6 +381,25 @@ impl TableType {
                     },
                 );
                 Ok(vec![first_column, second_column])
+            }
+            TableType::LeakyRelu(_) => {
+                // LeakyRelu: input column can be computed as for Relu (same domain),
+                // but output column is non-polynomial for negative values, so use committed column.
+                if point.len() != *quantization::BIT_LEN {
+                    return Err(LogUpError::VerifierError(format!(
+                        "Point was not the correct size to produce a leaky relu table evaluation, point size: {}, expected: {}",
+                        point.len(),
+                        *quantization::BIT_LEN
+                    )));
+                }
+
+                let first_column = point.iter().enumerate().fold(E::ZERO, |acc, (index, p)| {
+                    acc + *p * E::from_canonical_u64(1u64 << index)
+                }) - E::from_canonical_u64(1u64 << (*quantization::BIT_LEN - 1));
+
+                // Output column: verifier cannot compute it efficiently, so return only the input column.
+                // The output column will be committed and verified via PCS.
+                Ok(vec![first_column])
             }
             TableType::GELU(qd) => {
                 let size = qd.table_size();
@@ -465,6 +505,9 @@ impl TableType {
         match self {
             TableType::GELU(_) => transcript.get_and_append_challenge(b"GELU").elements,
             TableType::Relu => transcript.get_and_append_challenge(b"Relu").elements,
+            TableType::LeakyRelu(_) => {
+                transcript.get_and_append_challenge(b"LeakyRelu").elements
+            }
             TableType::Range | TableType::ErrorTable(..) => {
                 // Theres only one column for a range check so we don't need to generate a challenge
                 E::ONE
@@ -482,7 +525,7 @@ impl TableType {
     pub fn multiplicity_poly_vars(&self) -> usize {
         match self {
             TableType::GELU(qd) => qd.table_size(),
-            TableType::Range | TableType::Relu => *quantization::BIT_LEN,
+            TableType::Range | TableType::Relu | TableType::LeakyRelu(_) => *quantization::BIT_LEN,
             TableType::Clamping(bits) => *bits,
             TableType::Softmax(table_data) => table_data.size(),
             TableType::ErrorTable(_, allowable_error) => ceil_log2(2 * *allowable_error as usize),
@@ -494,6 +537,16 @@ impl TableType {
     /// Function that returns any MLEs that have to be committed for this [`TableType`]
     pub fn committed_columns<E: ExtensionField>(&self) -> Option<DenseMultilinearExtension<E>> {
         match self {
+            TableType::LeakyRelu(lr) => {
+                // Output column must be committed because the verifier can't compute it efficiently
+                let out_column = to_base::<E, _>(
+                    (*quantization::MIN - 1..=*quantization::MAX).map(|i| lr.apply_element(i)),
+                );
+                Some(DenseMultilinearExtension::<E>::from_evaluations_vec(
+                    *quantization::BIT_LEN,
+                    out_column,
+                ))
+            }
             TableType::GELU(qd) => {
                 let out_column = to_base::<E, _>(qd.table().map(|(_, elem)| elem));
                 Some(DenseMultilinearExtension::<E>::from_evaluations_vec(
@@ -551,7 +604,8 @@ impl TableType {
             TableType::Softmax(..)
             | TableType::ErrorTable(..)
             | TableType::InverseSQRT(..)
-            | TableType::GELU(..) => {
+            | TableType::GELU(..)
+            | TableType::LeakyRelu(..) => {
                 // For Softmax, InverSQRT and Error Table we just need the output column claim so the last of the slice
                 vec![claims.last().cloned().unwrap()]
             }
@@ -721,13 +775,14 @@ where
             let num_vars = ceil_log2(multiplicities.len());
             let mle =
                 DenseMultilinearExtension::<E>::from_evaluations_slice(num_vars, &multiplicities);
-            let commit = ctx.commitment_ctx.commit(&mle).map_err(|e| {
+            let mut commit = ctx.commitment_ctx.commit(&mle).map_err(|e| {
                 LogUpError::PolynomialError(format!(
                     "Error while committing to {} table multiplicity polynomial: {:?}",
                     table_type.name(),
                     e
                 ))
             })?;
+            PCS::drop_commitment_tree(&mut commit);
             Ok(LogUpWitness::<E, PCS>::new_table(
                 (commit, mle),
                 multiplicities,

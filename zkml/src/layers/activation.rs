@@ -45,6 +45,7 @@ const GELU_SCALE_FACTOR: usize = 1 << GELU_SCALE_EXP;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Activation<N> {
     Relu(Relu),
+    LeakyRelu(LeakyRelu),
     Gelu(GELU<N>),
 }
 
@@ -79,6 +80,7 @@ impl<N> OpInfo for Activation<N> {
     fn describe(&self) -> String {
         match self {
             Activation::Relu(_relu) => format!("RELU: {}", 1 << Relu::num_vars()),
+            Activation::LeakyRelu(_) => format!("LEAKY_RELU: {}", 1 << Relu::num_vars()),
             Activation::Gelu(_gelu) => "GELU".to_string(),
         }
     }
@@ -105,6 +107,12 @@ impl Evaluate<f32> for Activation<f32> {
                     .map(|input| relu.op(input))
                     .collect::<Vec<_>>(),
             )),
+            Activation::LeakyRelu(lrelu) => Ok(LayerOut::from_vec(
+                inputs
+                    .iter()
+                    .map(|input| lrelu.op(input))
+                    .collect::<Vec<_>>(),
+            )),
             Activation::Gelu(gelu) => gelu.evaluate::<E>(inputs, _unpadded_input_shapes),
         }
     }
@@ -127,6 +135,7 @@ impl QuantizeOp for Activation<f32> {
         );
         let q_op = match self {
             Activation::Relu(_) => Activation::Relu(Relu),
+            Activation::LeakyRelu(lr) => Activation::LeakyRelu(lr),
             Activation::Gelu(g) => Activation::Gelu(g.quantize(input_scaling[0])?),
         };
         Ok(QuantizeOutput::new(q_op, output_scalings))
@@ -143,6 +152,10 @@ impl Evaluate<Element> for Activation<Element> {
             Activation::Relu(relu) => inputs
                 .iter()
                 .map(|input| relu.op(input))
+                .collect::<Vec<_>>(),
+            Activation::LeakyRelu(lrelu) => inputs
+                .iter()
+                .map(|input| lrelu.op(input))
                 .collect::<Vec<_>>(),
             Activation::Gelu(g) => inputs
                 .iter()
@@ -161,6 +174,7 @@ where
     fn step_info(&self, id: NodeId, mut aux: ContextAux) -> Result<(LayerCtx<E>, ContextAux)> {
         match self {
             Activation::Relu(_) => aux.tables.insert(TableType::Relu),
+            Activation::LeakyRelu(lr) => aux.tables.insert(TableType::LeakyRelu(*lr)),
             // TODO: if we want to save on memory, we can use a pointer to the vector instead
             Activation::Gelu(gelu) => aux
                 .tables
@@ -194,6 +208,7 @@ where
             });
         let act = match self {
             Activation::Relu(relu) => Activation::Relu(*relu),
+            Activation::LeakyRelu(lr) => Activation::LeakyRelu(*lr),
             Activation::Gelu(g) => Activation::Gelu(g.clone()),
         };
         Ok((
@@ -264,7 +279,7 @@ where
         let mut col_two = Vec::<E::BaseField>::with_capacity(size);
         for (a, b) in inputs.iter().zip(outputs.iter()) {
             let (a, a_field): (Element, E) = match self {
-                Activation::Relu(_) => (*a, a.to_field()),
+                Activation::Relu(_) | Activation::LeakyRelu(_) => (*a, a.to_field()),
                 Activation::Gelu(g) => {
                     let scaled = a * g.quant_data.as_ref().unwrap().multiplier;
                     assert!(
@@ -296,7 +311,8 @@ where
             .map(|evaluations| {
                 let mle =
                     DenseMultilinearExtension::<E>::from_evaluations_slice(num_vars, &evaluations);
-                let commit = ctx.commitment_ctx.commit(&mle)?;
+                let mut commit = ctx.commitment_ctx.commit(&mle)?;
+                PCS::drop_commitment_tree(&mut commit);
                 Ok(((commit, mle), evaluations))
             })
             .collect::<Result<Vec<_>, anyhow::Error>>()?
@@ -355,6 +371,7 @@ where
     ) -> Result<Vec<Claim<E>>> {
         let table_type = match &self.op {
             Activation::Relu(_) => TableType::Relu,
+            Activation::LeakyRelu(lr) => TableType::LeakyRelu(*lr),
             Activation::Gelu(g) => TableType::GELU(g.quant_data.clone().unwrap()),
         };
         let (constant_challenge, column_separation_challenge) = verifier
@@ -378,6 +395,7 @@ impl<N> Activation<N> {
     fn table_type(&self) -> TableType {
         match self {
             Activation::Relu(_) => TableType::Relu,
+            Activation::LeakyRelu(lr) => TableType::LeakyRelu(*lr),
             Activation::Gelu(g) => TableType::GELU(g.quant_data.clone().unwrap()),
         }
     }
@@ -422,7 +440,7 @@ impl<N> Activation<N> {
                 let eval = input_claim.eval * mi;
                 Claim::new(input_claim.point.clone(), eval)
             }
-            _ => input_claim,
+            Activation::Relu(_) | Activation::LeakyRelu(_) => input_claim,
         };
         let output_claim = logup_proof.output_claims()[1].clone();
 
@@ -502,7 +520,9 @@ impl ActivationCtx {
 
         // 4. return the input claim for to be proven at subsequent step
         let input_claim = match &self.op {
-            Activation::Relu(_) => verifier_claims.claims()[0].clone(),
+            Activation::Relu(_) | Activation::LeakyRelu(_) => {
+                verifier_claims.claims()[0].clone()
+            }
             Activation::Gelu(g) => {
                 let claim = &verifier_claims.claims()[0];
                 let m: E = g.quant_data.as_ref().unwrap().multiplier.to_field();
@@ -552,6 +572,83 @@ impl Relu {
     #[inline(always)]
     pub fn apply<T: Number>(e: T) -> T {
         if e.is_negative() { T::default() } else { e }
+    }
+}
+
+/// LeakyReLU activation: f(x) = x if x >= 0, alpha * x if x < 0.
+/// Alpha is stored as a rational numerator/denominator for exact integer arithmetic.
+#[derive(Clone, Debug, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LeakyRelu {
+    /// Numerator of alpha (e.g., 1 for alpha=0.01)
+    pub alpha_numerator: Element,
+    /// Denominator of alpha (e.g., 100 for alpha=0.01)
+    pub alpha_denominator: Element,
+}
+
+impl Default for LeakyRelu {
+    fn default() -> Self {
+        Self::new(0.01)
+    }
+}
+
+impl LeakyRelu {
+    pub fn new(alpha: f32) -> Self {
+        // Rationalize common alpha values
+        let (num, den) = if (alpha - 0.01).abs() < 1e-6 {
+            (1, 100)
+        } else if (alpha - 0.1).abs() < 1e-6 {
+            (1, 10)
+        } else if (alpha - 0.2).abs() < 1e-6 {
+            (1, 5)
+        } else {
+            // General case: scale by 10000
+            let num = (alpha * 10000.0).round() as Element;
+            (num, 10000)
+        };
+        LeakyRelu {
+            alpha_numerator: num,
+            alpha_denominator: den,
+        }
+    }
+
+    pub fn alpha_f32(&self) -> f32 {
+        self.alpha_numerator as f32 / self.alpha_denominator as f32
+    }
+
+    pub fn num_vars() -> usize {
+        *BIT_LEN
+    }
+
+    /// Apply LeakyReLU to a single element.
+    /// Uses float multiply + round to match the float inference path exactly.
+    #[inline(always)]
+    pub fn apply_element(&self, e: Element) -> Element {
+        if e >= 0 {
+            e
+        } else {
+            let alpha = self.alpha_f32();
+            (alpha * e as f32).round() as Element
+        }
+    }
+
+    pub fn op<T: Number>(&self, input: &Tensor<T>) -> Tensor<T> {
+        let alpha = self.alpha_f32();
+        Tensor::new(
+            input.get_shape(),
+            input
+                .get_data()
+                .par_iter()
+                .map(|e| {
+                    if e.is_negative() {
+                        // unwrap is safe: f32 → f32 or i32 → f32 → i32 always succeeds
+                        let val = e.to_f32().unwrap();
+                        T::from_f32((alpha * val).round()).unwrap()
+                    } else {
+                        *e
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 }
 

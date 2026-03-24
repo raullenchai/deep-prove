@@ -254,6 +254,7 @@ where
             })
             .unzip();
 
+
         // Now we split the shifted part into pieces that fit into the range table
         let range_check_bit_size = *quantization::BIT_LEN;
         let range_mask: Element = (1 << range_check_bit_size) - 1;
@@ -295,7 +296,10 @@ where
                 let evaluations = to_base::<E, _>(vals);
                 let mle =
                     DenseMultilinearExtension::<E>::from_evaluations_slice(num_vars, &evaluations);
-                let commit = ctx.commitment_ctx.commit(&mle)?;
+                let mut commit = ctx.commitment_ctx.commit(&mle)?;
+                // Drop Merkle tree immediately after computing root hash to save memory.
+                // Root hash is cached for get_pure_commitment() during proving.
+                PCS::drop_commitment_tree(&mut commit);
                 Ok(((commit, mle), evaluations))
             })
             .collect::<Result<Vec<_>, anyhow::Error>>()?
@@ -312,7 +316,8 @@ where
                 let evaluations = to_base::<E, _>(chunk);
                 let mle =
                     DenseMultilinearExtension::<E>::from_evaluations_slice(num_vars, &evaluations);
-                let commit = ctx.commitment_ctx.commit(&mle)?;
+                let mut commit = ctx.commitment_ctx.commit(&mle)?;
+                PCS::drop_commitment_tree(&mut commit);
                 Ok(((commit, mle), evaluations))
             })
             .collect::<Result<Vec<_>, anyhow::Error>>()?
@@ -481,10 +486,14 @@ impl Requant {
         Ok(Tensor::<Element>::new(input.get_shape(), res))
     }
 
-    /// Function that tells us how large to make the clamping table
+    /// Function that tells us how large to make the clamping table.
+    /// The table covers signed range [-2^(cs-1), 2^(cs-1)) using Rust's exclusive range.
+    /// The max possible clamp value is ceil(2^intermediate_bit_size * fpm / 2^shift),
+    /// which can reach 2^(cs-1) at the boundary, so we add 1 bit to ensure the table
+    /// includes all reachable values.
     pub(crate) fn clamping_size(&self) -> usize {
         let fpm_bit_size = ceil_log2(self.fixed_point_multiplier as usize);
-        self.intermediate_bit_size + fpm_bit_size - self.shift()
+        self.intermediate_bit_size + fpm_bit_size - self.shift() + 1
     }
 
     pub fn write_to_transcript<E: ExtensionField, T: Transcript<E>>(&self, t: &mut T) {

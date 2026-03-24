@@ -112,7 +112,7 @@ pub trait PolynomialCommitmentScheme<E: ExtensionField>: Clone + Debug + Default
     type Param: Clone + Debug + Serialize + DeserializeOwned + Send + Sync;
     type ProverParam: Clone + Debug + Serialize + DeserializeOwned + Send + Sync;
     type VerifierParam: Clone + Debug + Serialize + DeserializeOwned + Send + Sync;
-    type CommitmentWithWitness: Clone + Debug + Serialize + DeserializeOwned + Send + Sync;
+    type CommitmentWithWitness: Clone + Debug + Default + Serialize + DeserializeOwned + Send + Sync;
     type Commitment: Clone + Debug + Default + Serialize + DeserializeOwned + Send + Sync;
     type CommitmentChunk: Clone + Debug + Default;
     type Proof: Clone + Debug + Serialize + DeserializeOwned + Send + Sync;
@@ -223,6 +223,18 @@ pub trait PolynomialCommitmentScheme<E: ExtensionField>: Clone + Debug + Default
         proof: &Self::Proof,
         transcript: &mut impl Transcript<E>,
     ) -> Result<(), Error>;
+
+    /// Drop internal tree/codeword data from a commitment witness to free memory,
+    /// while preserving polynomial evaluations for later re-commitment.
+    /// Default is a no-op; backends like Basefold override this.
+    fn drop_commitment_tree(_comm: &mut Self::CommitmentWithWitness) {}
+
+    /// Create a dummy/empty CommitmentWithWitness placeholder.
+    /// Used when the commitment will be dropped immediately (e.g., in deferred commitment mode).
+    /// This avoids the expensive RS encoding + Merkle tree construction.
+    fn dummy_commitment() -> Self::CommitmentWithWitness {
+        Self::CommitmentWithWitness::default()
+    }
 }
 
 pub trait NoninteractivePCS<E: ExtensionField>: PolynomialCommitmentScheme<E>

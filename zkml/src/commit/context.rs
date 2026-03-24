@@ -193,16 +193,21 @@ where
 }
 
 #[derive(Clone, Debug)]
-/// Claim about a polynomial used by the prover (so contain witness as well)
+/// Claim about a polynomial used by the prover. In normal mode, the commitment witness
+/// (Merkle tree) is dropped immediately to save memory and rebuilt on demand during opening
+/// proof generation. In high-memory mode (feature "high-memory"), the commitment is kept
+/// to avoid re-commitment overhead during `prove()`.
 pub struct CommitmentClaim<E, PCS>
 where
     PCS: PolynomialCommitmentScheme<E>,
     E::BaseField: Serialize + DeserializeOwned,
     E: ExtensionField + Serialize + DeserializeOwned,
 {
+    #[cfg(feature = "high-memory")]
     commitment: PCS::CommitmentWithWitness,
     poly: DenseMultilinearExtension<E>,
     claim: Claim<E>,
+    _pcs: std::marker::PhantomData<fn() -> PCS>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -287,23 +292,31 @@ where
         }
     }
     /// Add a claim about a witness polynomial.
+    ///
+    /// In normal mode: the CommitmentWithWitness (containing Merkle tree) is dropped
+    /// immediately to save memory. It will be rebuilt during `prove()`.
+    /// This trades ~50s of re-computation for ~100 GB of peak memory savings at 640×640.
+    ///
+    /// In high-memory mode (`--features high-memory`): the commitment is kept in memory,
+    /// avoiding the re-commitment overhead during `prove()`.
     pub fn add_witness_claim(
         &mut self,
         (commitment, mle): (PCS::CommitmentWithWitness, DenseMultilinearExtension<E>),
         claim: Claim<E>,
     ) -> Result<()> {
-        if mle.num_vars() <= PCS::trivial_num_vars() {
-            self.trivial_claims.push(CommitmentClaim {
-                commitment,
-                poly: mle,
-                claim,
-            });
+        let claim_struct = CommitmentClaim {
+            #[cfg(feature = "high-memory")]
+            commitment,
+            poly: mle,
+            claim,
+            _pcs: std::marker::PhantomData,
+        };
+        #[cfg(not(feature = "high-memory"))]
+        drop(commitment);
+        if claim_struct.poly.num_vars() <= PCS::trivial_num_vars() {
+            self.trivial_claims.push(claim_struct);
         } else {
-            self.claims.push(CommitmentClaim {
-                commitment,
-                poly: mle,
-                claim,
-            });
+            self.claims.push(claim_struct);
         }
         Ok(())
     }
@@ -352,12 +365,15 @@ where
     }
 
     /// Produce the [`ModelOpeningProof`] for this inference trace.
+    ///
+    /// In normal mode: re-commits all polynomials to rebuild Merkle trees that were
+    /// dropped earlier to save memory.
+    /// In high-memory mode: uses stored commitments directly (no re-commitment needed).
     pub fn prove<T: Transcript<E>>(
         &mut self,
         commitment_context: &CommitmentContext<E, PCS>,
         transcript: &mut T,
     ) -> Result<ModelOpeningProof<E, PCS>> {
-        // Prepare the parts that go into the batch proof
         #[allow(clippy::type_complexity)]
         let (comms, (polys, (points, evaluations))): (
             Vec<PCS::CommitmentWithWitness>,
@@ -371,33 +387,46 @@ where
             .enumerate()
             .map(|(i, claim)| {
                 let CommitmentClaim {
+                    #[cfg(feature = "high-memory")]
                     commitment,
                     poly,
                     claim,
+                    ..
                 } = claim;
+                // In normal mode: re-commit to rebuild Merkle tree for opening proof.
+                // In high-memory mode: use the stored commitment directly.
+                #[cfg(not(feature = "high-memory"))]
+                let commitment = commitment_context.commit(&poly)
+                    .expect("re-commitment should succeed for previously committed polynomial");
+                #[cfg(feature = "high-memory")]
+                let _ = &commitment_context; // suppress unused warning
                 let Claim { point, eval } = claim;
 
                 let evaluation = Evaluation::<E>::new(i, i, eval);
                 (commitment, (poly, (point, evaluation)))
             })
             .unzip();
-        // Make the trivial proofs.
         let trivial_proofs = self
             .trivial_claims
-            .iter()
+            .drain(..)
             .map(|claim| {
                 let CommitmentClaim {
+                    #[cfg(feature = "high-memory")]
                     commitment,
                     poly,
                     claim: inner_claim,
+                    ..
                 } = claim;
+                #[cfg(not(feature = "high-memory"))]
+                let commitment = commitment_context.commit(&poly)
+                    .context("re-committing trivial polynomial for opening proof")?;
                 let Claim { point, eval } = inner_claim;
                 PCS::open(
                     commitment_context.prover_params(),
-                    poly,
-                    commitment,
-                    point,
-                    eval,
+                    &poly,
+                    &commitment,
+                    &point,
+                    &eval,
                     transcript,
                 )
                 .map_err(|e| anyhow!("Could not open trivial commitment: {:?}", e))

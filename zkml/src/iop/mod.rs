@@ -9,6 +9,7 @@ use ff_ext::ExtensionField;
 use mpcs::PolynomialCommitmentScheme;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod context;
+pub mod fanout;
 pub mod prover;
 pub mod verifier;
 
@@ -28,6 +29,9 @@ where
     table_proofs: Vec<TableProof<E, PCS>>,
     /// the commitment proofs related to the weights
     commit: ModelOpeningProof<E, PCS>,
+    /// Proofs for fan-out claim reduction (when a node's output feeds multiple consumers)
+    #[serde(default)]
+    fanout_proofs: HashMap<NodeId, fanout::FanoutReductionProof<E>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -136,5 +140,177 @@ mod test {
         let proof = prover.prove(trace).expect("unable to generate proof");
         let mut verifier_transcript = default_transcript();
         verify::<_, _, _>(ctx, proof, io, &mut verifier_transcript).expect("invalid proof");
+    }
+
+    /// Test proving a model with fan-out: Dense → ReLU → (Dense A, Dense B) → two outputs
+    /// ReLU's output fans out to two downstream Dense layers.
+    #[test]
+    fn test_prover_steps_fanout() {
+        use crate::{
+            layers::{
+                Layer,
+                activation::{Activation, Relu},
+                dense::Dense,
+                provable::Edge,
+            },
+            model::test::prove_model,
+        };
+
+        init_test_logging_default();
+
+        let input_shape = vec![64usize].into();
+        let mut model = Model::<f32>::new_from_input_shapes(
+            vec![input_shape],
+            crate::padding::PaddingMode::NoPadding,
+        );
+
+        // Dense → ReLU (has lookup table)
+        let dense1 = Dense::random(vec![42usize, 64].into());
+        let dense1_node = model
+            .add_consecutive_layer(Layer::Dense(dense1), None)
+            .unwrap();
+        let relu_node = model
+            .add_consecutive_layer(
+                Layer::Activation(Activation::Relu(Relu::new())),
+                Some(dense1_node),
+            )
+            .unwrap();
+
+        // Fan-out: ReLU output → Dense A and Dense B (both read from relu_node)
+        let dense_a = Dense::random(vec![37usize, 42].into());
+        let dense_a_node = model
+            .add_consecutive_layer(Layer::Dense(dense_a), Some(relu_node))
+            .unwrap();
+        let dense_b = Dense::random(vec![29usize, 42].into());
+        let dense_b_node = model
+            .add_consecutive_layer(Layer::Dense(dense_b), Some(relu_node))
+            .unwrap();
+
+        // Two outputs
+        model
+            .route_output(Some(vec![
+                Edge::new(dense_a_node, 0),
+                Edge::new(dense_b_node, 0),
+            ]))
+            .unwrap();
+
+        model.describe();
+        prove_model(model).expect("Fan-out model prove+verify failed");
+    }
+
+    /// Test proving a model with Add (static operand) after ReLU:
+    /// Dense → ReLU → Add(static) → Dense → output
+    /// This isolates Add + lookup interaction without skip connections.
+    #[test]
+    fn test_prover_add_static_with_relu() {
+        use crate::{
+            layers::{
+                Layer,
+                activation::{Activation, Relu},
+                add::Add,
+                dense::Dense,
+            },
+            model::test::prove_model,
+            tensor::Tensor,
+        };
+
+        init_test_logging_default();
+
+        // Use small dimensions to avoid Requant overflow with random weights
+        let input_shape = vec![8usize].into();
+        let mut model = Model::<f32>::new_from_input_shapes(
+            vec![input_shape],
+            crate::padding::PaddingMode::NoPadding,
+        );
+
+        // Dense(8→8) → ReLU → Add(static operand) → Dense(8→4)
+        let dense1 = Dense::random(vec![8usize, 8].into());
+        let dense1_node = model
+            .add_consecutive_layer(Layer::Dense(dense1), None)
+            .unwrap();
+        let relu_node = model
+            .add_consecutive_layer(
+                Layer::Activation(Activation::Relu(Relu::new())),
+                Some(dense1_node),
+            )
+            .unwrap();
+        let operand = Tensor::<f32>::random(&vec![8usize].into());
+        let add_node = model
+            .add_consecutive_layer(
+                Layer::Add(Add::new_with(operand, vec![8usize].into())),
+                Some(relu_node),
+            )
+            .unwrap();
+        let dense2 = Dense::random(vec![4usize, 8].into());
+        let _ = model
+            .add_consecutive_layer(Layer::Dense(dense2), Some(add_node))
+            .unwrap();
+        model.route_output(None).unwrap();
+
+        model.describe();
+        prove_model(model).expect("Add(static) + ReLU prove+verify failed");
+    }
+
+    /// Test proving a model with Add (skip connection, two dynamic inputs):
+    /// Input → Dense A → ReLU → Add → Dense C
+    ///                           ↑
+    /// Input → Dense B ──────────┘
+    /// Tests the Add layer with two dynamic inputs from different graph paths.
+    #[test]
+    fn test_prover_add_skip_connection() {
+        use crate::{
+            layers::{
+                Layer,
+                activation::{Activation, Relu},
+                add::Add,
+                dense::Dense,
+                provable::{Edge, Node},
+            },
+            model::test::prove_model,
+        };
+
+        init_test_logging_default();
+
+        // Use small dimensions to avoid Requant overflow with random weights
+        let input_shape = vec![8usize].into();
+        let mut model = Model::<f32>::new_from_input_shapes(
+            vec![input_shape],
+            crate::padding::PaddingMode::NoPadding,
+        );
+
+        // Main path: Dense A(8→8) → ReLU
+        let dense_a = Dense::random(vec![8usize, 8].into());
+        let dense_a_node = model
+            .add_consecutive_layer(Layer::Dense(dense_a), None)
+            .unwrap();
+        let relu_node = model
+            .add_consecutive_layer(
+                Layer::Activation(Activation::Relu(Relu::new())),
+                Some(dense_a_node),
+            )
+            .unwrap();
+
+        // Skip path: Dense B(8→8) (same input → same output size as main path)
+        let dense_b = Dense::random(vec![8usize, 8].into());
+        let dense_b_node = model
+            .add_consecutive_layer(Layer::Dense(dense_b), None)
+            .unwrap();
+
+        // Add: main (relu_node) + skip (dense_b_node) → two dynamic inputs
+        let add_node_struct = Node::new(
+            vec![Edge::new(relu_node, 0), Edge::new(dense_b_node, 0)],
+            Layer::Add(Add::new()),
+        );
+        let add_node = model.add_node(add_node_struct).unwrap();
+
+        // Output: Dense C(8→4)
+        let dense_c = Dense::random(vec![4usize, 8].into());
+        let _ = model
+            .add_consecutive_layer(Layer::Dense(dense_c), Some(add_node))
+            .unwrap();
+        model.route_output(None).unwrap();
+
+        model.describe();
+        prove_model(model).expect("Add skip connection prove+verify failed");
     }
 }

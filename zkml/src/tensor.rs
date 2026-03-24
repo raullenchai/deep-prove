@@ -261,36 +261,27 @@ pub fn index_u<E: ExtensionField>(u: &[E], n: usize) -> impl Iterator<Item = E> 
 pub fn fft<E: ExtensionField + Send + Sync>(v: &mut Vec<E>, flag: bool) {
     let n = v.len();
     let logn = ark_std::log2(n);
-    let mut rev: Vec<usize> = vec![0; n];
+
+    // Bit-reversal permutation — direct swap without collecting
+    for i in 0..n {
+        let mut rev_i = 0usize;
+        let mut x = i;
+        for _ in 0..logn {
+            rev_i = (rev_i << 1) | (x & 1);
+            x >>= 1;
+        }
+        if rev_i > i {
+            v.swap(i, rev_i);
+        }
+    }
+
+    // Pre-compute twiddle factors
     let mut w: Vec<E> = vec![E::ZERO; n];
-
-    rev[0] = 0;
-
-    for i in 1..n {
-        rev[i] = rev[i >> 1] >> 1 | ((i) & 1) << (logn - 1);
-    }
     w[0] = E::ONE;
-
     let rou: E = get_root_of_unity(logn as usize);
-    w[1] = rou;
-
-    if flag {
-        w[1] = w[1].inverse();
-    }
-
+    w[1] = if flag { rou.inverse() } else { rou };
     for i in 2..n {
         w[i] = w[i - 1] * w[1];
-    }
-
-    // Collect indices that need to be swapped
-    let swaps: Vec<(usize, usize)> = (0..n)
-        .into_par_iter()
-        .filter_map(|i| if rev[i] < i { Some((i, rev[i])) } else { None })
-        .collect();
-
-    // Perform swaps sequentially
-    for (i, j) in swaps {
-        v.swap(i, j);
     }
 
     let mut i: usize = 2;
@@ -461,19 +452,20 @@ impl Tensor<Element> {
     ) -> (Tensor<Element>, ConvData<F>) {
         // input to field elements
         let n_x = x.shape[1].next_power_of_two();
+        assert_eq!(n_x, self.nw(),
+            "fft_conv: n_x={} (shape {:?}) != nw={} (kw={}, kx={})",
+            n_x, x.shape, self.nw(), self.kw(), self.kx());
         let real_input = x.data.par_iter().map(|e| e.to_field()).collect::<Vec<_>>();
         let new_n = 2 * n_x * n_x;
 
         let (x_vec, input): (Vec<Vec<F>>, Vec<Vec<F>>) = real_input
             .par_chunks(n_x * n_x)
             .map(|chunk| {
-                let xx_input = chunk.iter().cloned().rev().collect::<Vec<_>>();
-                let mut xx_fft = xx_input
-                    .iter()
-                    .cloned()
-                    .chain(std::iter::repeat(F::ZERO))
-                    .take(new_n)
-                    .collect::<Vec<_>>();
+                // Reverse into xx_input (needed for proving)
+                let xx_input: Vec<F> = chunk.iter().copied().rev().collect();
+                // Build FFT buffer: copy reversed input + zero-pad in one pass
+                let mut xx_fft = vec![F::ZERO; new_n];
+                xx_fft[..xx_input.len()].copy_from_slice(&xx_input);
                 fft(&mut xx_fft, false);
                 (xx_fft, xx_input)
             })
@@ -481,34 +473,41 @@ impl Tensor<Element> {
         // let dim1 = x_vec.len();
         // let dim2 = x_vec[0].len();
 
-        let mut out = vec![vec![F::ZERO; 2 * self.nw() * self.nw()]; self.kw()];
-
-        for i in 0..self.kw() {
-            for j in 0..self.kx() {
-                let range = (i * self.kx() * self.real_nw() * self.real_nw()
-                    + j * self.real_nw() * self.real_nw())
-                    ..(i * self.kx() * self.real_nw() * self.real_nw()
-                        + (j + 1) * self.real_nw() * self.real_nw());
-                let mut w_fft_temp = index_w(
-                    &self.data[range],
-                    self.real_nw(),
-                    self.nw(),
-                    2 * self.nw() * self.nw(),
-                )
-                .collect::<Vec<F>>();
-                fft(&mut w_fft_temp, false);
-                for k in 0..out[i].len() {
-                    out[i][k] += x_vec[j][k] * w_fft_temp[k];
+        // Parallelize convolution across output channels — each out[i] is independent
+        let out_size = 2 * self.nw() * self.nw();
+        let out: Vec<Vec<F>> = (0..self.kw())
+            .into_par_iter()
+            .map(|i| {
+                let mut out_i = vec![F::ZERO; out_size];
+                for j in 0..self.kx() {
+                    let range = (i * self.kx() * self.real_nw() * self.real_nw()
+                        + j * self.real_nw() * self.real_nw())
+                        ..(i * self.kx() * self.real_nw() * self.real_nw()
+                            + (j + 1) * self.real_nw() * self.real_nw());
+                    let mut w_fft_temp = index_w(
+                        &self.data[range],
+                        self.real_nw(),
+                        self.nw(),
+                        2 * self.nw() * self.nw(),
+                    )
+                    .collect::<Vec<F>>();
+                    fft(&mut w_fft_temp, false);
+                    for k in 0..out_i.len() {
+                        out_i[k] += x_vec[j][k] * w_fft_temp[k];
+                    }
                 }
-            }
-        }
+                out_i
+            })
+            .collect();
         let prod = out.clone();
-        for elt in out.iter_mut() {
-            fft(elt, true);
-        }
-
-        // TODO: remove the requirement to keep the output value intact
-        let output = out;
+        // Parallelize iFFT across output channels
+        let output: Vec<Vec<F>> = out
+            .into_par_iter()
+            .map(|mut elt| {
+                fft(&mut elt, true);
+                elt
+            })
+            .collect();
         let conv_data = ConvData::new(real_input, input, x_vec, prod, output, n_x);
         (
             Tensor::new(

@@ -330,6 +330,7 @@ where
                     num_vars: poly.num_vars,
                     is_base,
                     num_polys: 1,
+                    cached_root: None,
                 })
             }
             PolyEvalsCodeword::TooSmall(evals) => {
@@ -343,6 +344,7 @@ where
                     num_vars: poly.num_vars,
                     is_base,
                     num_polys: 1,
+                    cached_root: None,
                 })
             }
             PolyEvalsCodeword::TooBig(num_vars) => Err(Error::PolynomialTooLarge(num_vars)),
@@ -417,6 +419,7 @@ where
                     num_vars: polys[0].num_vars,
                     is_base,
                     num_polys: polys.len(),
+                    cached_root: None,
                 }
             }
             PolyEvalsCodeword::TooSmall(_) => {
@@ -438,6 +441,7 @@ where
                     num_vars: polys[0].num_vars,
                     is_base,
                     num_polys: polys.len(),
+                    cached_root: None,
                 }
             }
             PolyEvalsCodeword::TooBig(num_vars) => return Err(Error::PolynomialTooLarge(num_vars)),
@@ -1203,6 +1207,13 @@ where
 
     fn trivial_num_vars() -> usize {
         Spec::get_basecode_msg_size_log()
+    }
+
+    fn drop_commitment_tree(comm: &mut Self::CommitmentWithWitness) {
+        #[cfg(not(feature = "high-memory"))]
+        comm.drop_tree_keep_evals();
+        #[cfg(feature = "high-memory")]
+        let _ = comm; // keep full Merkle tree in memory
     }
 }
 

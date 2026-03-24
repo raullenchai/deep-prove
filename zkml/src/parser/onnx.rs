@@ -93,18 +93,17 @@ fn from_inference_model(model: InferenceModel) -> Result<Model<f32>> {
 
     let mut pmodel = Model::new_from_input_shapes(vec![input_shape], PaddingMode::NoPadding);
     let mut it = inference_order[1..].iter().peekable();
-    let mut first_node = true;
+    let input_source_id = inference_order[0];
     let mut last_node_id = 0;
     let parser = ParserFactory::init();
     while let Some((id, zkml_node)) = parser
-        .parse_node(onnx_model, &mut it, first_node)
+        .parse_node(onnx_model, &mut it, input_source_id)
         .transpose()?
     {
         let desc = zkml_node.operation.describe();
         pmodel
             .add_node_with_id(id, zkml_node)
             .context(format!("adding node {desc}:"))?;
-        first_node = false;
         last_node_id = id;
     }
     let outputs = onnx_model
@@ -150,10 +149,15 @@ impl<'a, I: Iterator<Item = &'a usize> + Sized> ParserFactory<'a, I> {
         m.insert("Gemm.ab", load_gemm as LoadFn<'a, I>);
         m.insert("MatMul", load_gemm as LoadFn<'a, I>); //ToDo: currently MatMul is only used for dense layers without bias;
         // we would probably need an ad-hoc method when introducing general purpose matrix multiplication layer
+        m.insert("LeakyRelu", load_leaky_relu as LoadFn<'a, I>);
         m.insert("Relu", load_relu as LoadFn<'a, I>);
         m.insert("Flatten", load_flatten as LoadFn<'a, I>);
         m.insert("Pool", load_maxpool as LoadFn<'a, I>);
         m.insert("Reshape", load_reshape as LoadFn<'a, I>);
+        m.insert("Add", load_add as LoadFn<'a, I>);
+        m.insert("Concat", load_concat as LoadFn<'a, I>);
+        m.insert("Resize", load_upsample as LoadFn<'a, I>);
+        m.insert("Upsample", load_upsample as LoadFn<'a, I>);
         ParserFactory(m)
     }
 
@@ -161,7 +165,7 @@ impl<'a, I: Iterator<Item = &'a usize> + Sized> ParserFactory<'a, I> {
         &self,
         model: &OnnxModel,
         iter: &mut Peekable<I>,
-        first_node: bool,
+        input_source_id: usize,
     ) -> Option<Result<(NodeId, CustomNode)>> {
         let curr_node_id = iter.next()?;
         let curr_node = model.node(*curr_node_id);
@@ -171,9 +175,12 @@ impl<'a, I: Iterator<Item = &'a usize> + Sized> ParserFactory<'a, I> {
         );
         #[allow(unused_variables)]
         let op_name = &curr_node.name;
-        if let Some(layer_name) = self
-            .0
-            .keys()
+        // Sort keys by length descending to match longest first.
+        // This prevents "Relu" from matching "LeakyRelu" before "LeakyRelu" gets a chance.
+        let mut sorted_keys: Vec<&&str> = self.0.keys().collect();
+        sorted_keys.sort_by(|a, b| b.len().cmp(&a.len()));
+        if let Some(layer_name) = sorted_keys
+            .into_iter()
             .find(|&&layer_name| op_name.contains(layer_name))
         {
             debug!("current node {:?}", curr_node.op);
@@ -181,15 +188,20 @@ impl<'a, I: Iterator<Item = &'a usize> + Sized> ParserFactory<'a, I> {
 
             Some(
                 parser(model, *curr_node_id, curr_node, iter).map(|(node_id, mut node)| {
-                    if first_node {
-                        // if the node is the first one, we need to add the
-                        // input edge as an input to the node
-                        node.inputs = node
-                            .inputs
-                            .into_iter()
-                            .map(|x| Edge::new_at_edge(x.index))
-                            .collect();
-                    }
+                    // Convert any edge pointing to the input source node
+                    // to a model-input edge (node=None). This handles
+                    // branching graphs where multiple nodes read from the input.
+                    node.inputs = node
+                        .inputs
+                        .into_iter()
+                        .map(|x| {
+                            if x.node == Some(input_source_id) {
+                                Edge::new_at_edge(x.index)
+                            } else {
+                                x
+                            }
+                        })
+                        .collect();
                     debug!(
                         "parsed node id: {:?} : {:?} <- inputs: {:?}",
                         curr_node_id,
@@ -358,6 +370,51 @@ fn load_relu<'a, I: Iterator<Item = &'a usize> + Sized>(
     let provable_node = crate::layers::provable::Node::new(
         vec![Edge::new(real_input_id.node, real_input_id.slot)],
         Layer::Activation(Activation::Relu(relu)),
+    );
+    Ok((node_id, provable_node))
+}
+
+fn load_leaky_relu<'a, I: Iterator<Item = &'a usize> + Sized>(
+    model: &OnnxModel,
+    node_id: NodeId,
+    node: &OnnxNode,
+    _iter: &mut Peekable<I>,
+) -> Result<(NodeId, CustomNode)> {
+    // LeakyRelu in tract may appear as:
+    // 1. A single-input node (tract preserves the LeakyRelu op directly), or
+    // 2. A two-input Max(x, alpha*x) decomposition (like Relu becomes Max(x, 0))
+
+    // Default alpha for LeakyRelu
+    let alpha: f32 = 0.01;
+
+    let input_link = if node.inputs.len() == 1 {
+        // Single input: tract kept LeakyRelu as-is
+        node.inputs[0]
+    } else if node.inputs.len() == 2 {
+        // Two inputs: decomposed like Relu. Find the real input.
+        match model.node(node.inputs[1].node).op_as::<Const>() {
+            Some(_) => node.inputs[0],
+            None => {
+                ensure_onnx!(
+                    model.node(node.inputs[0].node).op_as::<Const>().is_some(),
+                    "LeakyRelu {} has no constant input",
+                    node.name
+                );
+                node.inputs[1]
+            }
+        }
+    } else {
+        return err(format!(
+            "LeakyRelu {} has unexpected number of inputs: {}",
+            node.name,
+            node.inputs.len()
+        ));
+    };
+
+    let leaky_relu = crate::layers::activation::LeakyRelu::new(alpha);
+    let provable_node = crate::layers::provable::Node::new(
+        vec![Edge::new(input_link.node, input_link.slot)],
+        Layer::Activation(Activation::LeakyRelu(leaky_relu)),
     );
     Ok((node_id, provable_node))
 }
@@ -587,8 +644,14 @@ fn load_conv<'a, I: Iterator<Item = &'a usize> + Sized>(
     _iter: &mut Peekable<I>,
 ) -> Result<(NodeId, CustomNode)> {
     let conv_node = downcast_to::<Conv>(node)?;
-    // TODO: once we support different padding and strides, extract the data in this function
-    check_conv2d_attributes(conv_node)?;
+    let attrs = check_conv2d_attributes(conv_node)?;
+    if attrs.stride > 1 {
+        return err(format!(
+            "Conv {} has stride={}, which is not yet supported. \
+             Convert to stride=1 Conv + MaxPool in PyTorch before export.",
+            node.name, attrs.stride
+        ));
+    }
     // TODO: support for conv without bias
     ensure_onnx!(
         node.inputs.len() == 3,
@@ -604,7 +667,6 @@ fn load_conv<'a, I: Iterator<Item = &'a usize> + Sized>(
     let filter_const = extract_const_tensor(filter_node)?;
     let bias_const = extract_const_tensor(bias_node)?;
     let conv = if bias_const.is_empty() {
-        // it's a convolution layer without bias
         Convolution::new_without_bias(filter_const)
     } else {
         Convolution::new(filter_const, bias_const)
@@ -613,6 +675,104 @@ fn load_conv<'a, I: Iterator<Item = &'a usize> + Sized>(
         vec![Edge::new(input_link.node, input_link.slot)],
         Layer::Convolution(conv),
     );
+    Ok((node_id, provable_node))
+}
+
+/// Load an Add node — element-wise addition of two tensors (skip connections)
+fn load_add<'a, I: Iterator<Item = &'a usize> + Sized>(
+    model: &OnnxModel,
+    node_id: NodeId,
+    node: &OnnxNode,
+    _iter: &mut Peekable<I>,
+) -> Result<(NodeId, CustomNode)> {
+    ensure_onnx!(
+        node.inputs.len() == 2,
+        "Add {} must have exactly 2 inputs: {}",
+        node.name,
+        node.inputs.len()
+    );
+    let input0 = node.inputs[0];
+    let input1 = node.inputs[1];
+
+    // Check if one input is a constant (static add) or both are dynamic (skip connection)
+    let is_const0 = model.node(input0.node).op_as::<Const>().is_some();
+    let is_const1 = model.node(input1.node).op_as::<Const>().is_some();
+
+    let (add, edges) = if is_const1 {
+        // input1 is constant: static add
+        let const_tensor = extract_const_tensor(model.node(input1.node))?;
+        let shape = const_tensor.get_shape();
+        (
+            crate::layers::add::Add::new_with(const_tensor, shape),
+            vec![Edge::new(input0.node, input0.slot)],
+        )
+    } else if is_const0 {
+        // input0 is constant: static add (swap)
+        let const_tensor = extract_const_tensor(model.node(input0.node))?;
+        let shape = const_tensor.get_shape();
+        (
+            crate::layers::add::Add::new_with(const_tensor, shape),
+            vec![Edge::new(input1.node, input1.slot)],
+        )
+    } else {
+        // Both dynamic: skip connection add
+        (
+            crate::layers::add::Add::new(),
+            vec![
+                Edge::new(input0.node, input0.slot),
+                Edge::new(input1.node, input1.slot),
+            ],
+        )
+    };
+
+    let provable_node = crate::layers::provable::Node::new(edges, Layer::Add(add));
+    Ok((node_id, provable_node))
+}
+
+fn load_concat<'a, I: Iterator<Item = &'a usize> + Sized>(
+    _model: &OnnxModel,
+    node_id: NodeId,
+    node: &OnnxNode,
+    _iter: &mut Peekable<I>,
+) -> Result<(NodeId, CustomNode)> {
+    ensure_onnx!(
+        node.inputs.len() == 2,
+        "Concat {} must have exactly 2 inputs, got {}",
+        node.name,
+        node.inputs.len()
+    );
+
+    let input0 = node.inputs[0];
+    let input1 = node.inputs[1];
+
+    let concat = crate::layers::concat::Concat::new();
+    let edges = vec![
+        Edge::new(input0.node, input0.slot),
+        Edge::new(input1.node, input1.slot),
+    ];
+
+    let provable_node = crate::layers::provable::Node::new(edges, Layer::Concat(concat));
+    Ok((node_id, provable_node))
+}
+
+fn load_upsample<'a, I: Iterator<Item = &'a usize> + Sized>(
+    _model: &OnnxModel,
+    node_id: NodeId,
+    node: &OnnxNode,
+    _iter: &mut Peekable<I>,
+) -> Result<(NodeId, CustomNode)> {
+    // ONNX Resize/Upsample: first input is the tensor, others are scales/sizes (constants)
+    ensure_onnx!(
+        !node.inputs.is_empty(),
+        "Upsample/Resize {} must have at least 1 input",
+        node.name
+    );
+
+    let input0 = node.inputs[0];
+    let upsample = crate::layers::upsample::Upsample::new();
+    let edges = vec![Edge::new(input0.node, input0.slot)];
+
+    let provable_node = crate::layers::provable::Node::new(edges, Layer::Upsample(upsample));
     Ok((node_id, provable_node))
 }
 
@@ -644,28 +804,48 @@ fn get_node_output_shape(node: &OnnxNode, output_idx: usize) -> Result<Shape> {
     Ok(shape.to_vec().into())
 }
 
+/// Conv2d attributes: padding and stride
+pub struct Conv2dAttrs {
+    pub padding: usize,  // symmetric padding (same for all sides)
+    pub stride: usize,
+}
+
 /// Get the conv2d attributes and assert if supported by DeepProve
-fn check_conv2d_attributes(node: &Conv) -> Result<()> {
+fn check_conv2d_attributes(node: &Conv) -> Result<Conv2dAttrs> {
     let Some(ref strides) = node.pool_spec.strides else {
         return err(format!("Conv has no strides: {}", node.name()));
     };
-    ensure_onnx!(strides.iter().all(|&x| x == 1), "Strides must be {}", 1);
-    ensure_onnx!(strides.iter().all(|&x| x == 1), "Strides must be {}", 1);
-    let PaddingSpec::Explicit(ref pad0, ref pad1) = &node.pool_spec.padding else {
-        return err(format!("Conv has no pads: {}", node.name()));
+    // Support stride 1 and 2
+    ensure_onnx!(
+        strides.iter().all(|&x| x == 1 || x == 2),
+        "Strides for {} must be 1 or 2: {:?}",
+        node.name(),
+        strides
+    );
+    ensure_onnx!(
+        strides[0] == strides[1],
+        "Strides for {} must be equal: {:?}",
+        node.name(),
+        strides
+    );
+    let stride = strides[0];
+
+    // Support symmetric padding
+    let padding = match &node.pool_spec.padding {
+        PaddingSpec::Explicit(pad0, pad1) => {
+            // All padding values must be equal (symmetric)
+            ensure_onnx!(
+                pad0.iter().all(|&x| x == pad0[0]) && pad1.iter().all(|&x| x == pad0[0]),
+                "Padding for {} must be symmetric: pad0={:?}, pad1={:?}",
+                node.name(),
+                pad0,
+                pad1,
+            );
+            pad0[0]
+        }
+        _ => return err(format!("Conv has unsupported padding spec: {}", node.name())),
     };
-    ensure_onnx!(
-        pad0.iter().all(|&x| x == 0),
-        "Padding for {}must be 0s: {:?}",
-        node.name(),
-        pad0,
-    );
-    ensure_onnx!(
-        pad1.iter().all(|&x| x == 0),
-        "Padding for {}must be 0s: {:?}",
-        node.name(),
-        pad1,
-    );
+
     let Some(ref dilations) = node.pool_spec.dilations else {
         return err(format!("Conv has no dilations: {}", node.name()));
     };
@@ -694,7 +874,7 @@ fn check_conv2d_attributes(node: &Conv) -> Result<()> {
         node.name(),
         kernel_shape
     );
-    Ok(())
+    Ok(Conv2dAttrs { padding, stride })
 }
 
 fn err<T>(msg: String) -> Result<T> {

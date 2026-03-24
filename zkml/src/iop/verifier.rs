@@ -99,13 +99,22 @@ where
                 .get(&node_id)
                 .ok_or(anyhow!("Proof for node {} not found", node_id))?;
             if let Some((num, denom)) = node_proof.get_lookup_data() {
+                trace!(
+                    "Lookup data from node {node_id} ({}): {} numerators",
+                    node_proof.variant_name(),
+                    num.len()
+                );
                 numerators.extend(num.into_iter());
                 denominators.extend(denom.into_iter());
             }
         }
 
-        proof.table_proofs.iter().for_each(|proof| {
+        proof.table_proofs.iter().enumerate().for_each(|(i, proof)| {
             let (nums, denoms) = proof.lookup.fractional_outputs();
+            trace!(
+                "Lookup data from table proof {i}: {} numerators",
+                nums.len()
+            );
             numerators.extend(nums);
             denominators.extend(denoms);
         });
@@ -196,16 +205,52 @@ where
                 "Verifying proof {} for node {node_id}",
                 node_proof.variant_name(),
             );
-            let claims_for_verify = step.claims_for_node(&claims_by_layer, &out_claims)?;
+
+            // Collect output claims, handling fan-out via reduction
+            let owned_claims: Vec<Claim<E>> = if step.has_fanout() {
+                let multi_claims =
+                    step.collect_output_claims(&claims_by_layer, &out_claims)?;
+                let mut reduced = Vec::new();
+                for claims in multi_claims.into_iter() {
+                    if claims.len() == 1 {
+                        reduced.push(claims[0].clone());
+                    } else {
+                        // Fan-out: verify reduction
+                        ensure!(
+                            claims.len() == 2,
+                            "Fan-out > 2 not yet supported (node {node_id})"
+                        );
+                        let fanout_proof = proof.fanout_proofs.get(&node_id).ok_or(
+                            anyhow!("Fan-out proof not found for node {node_id}")
+                        )?;
+                        let reduced_claim =
+                            super::fanout::reduce_two_claims_verifier(
+                                claims[0],
+                                claims[1],
+                                fanout_proof,
+                                self.transcript,
+                            )?;
+                        reduced.push(reduced_claim);
+                    }
+                }
+                reduced
+            } else {
+                step.claims_for_node(&claims_by_layer, &out_claims)?
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            };
+
+            let claims_refs: Vec<&Claim<E>> = owned_claims.iter().collect();
             let claims = {
                 if step.ctx.is_provable() {
                     // we verify the proof
                     step.ctx
-                        .verify(node_proof, &claims_for_verify, &mut self, shape_step)?
+                        .verify(node_proof, &claims_refs, &mut self, shape_step)?
                 } else {
                     // we only propagate the claims, without changing them, as a non-provable layer
                     // shouldn't change the input values
-                    claims_for_verify.into_iter().cloned().collect()
+                    owned_claims
                 }
             };
             claims_by_layer.insert(node_id, claims);

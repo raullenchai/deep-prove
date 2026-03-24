@@ -198,7 +198,7 @@ where
 
             let mut vp = VirtualPolynomial::<E>::new(f1.num_vars);
             vp.add_mle_list(
-                vec![f1.clone().into(), f2.clone().into(), f3.clone().into()],
+                vec![f1.into(), f2.into(), f3.into()],
                 E::ONE,
             );
             #[allow(deprecated)]
@@ -322,7 +322,7 @@ where
         let f_red = w_red.into_mle();
 
         let mut vp = VirtualPolynomial::<E>::new(f_m.num_vars);
-        vp.add_mle_list(vec![f_m.clone().into(), f_red.clone().into()], E::ONE);
+        vp.add_mle_list(vec![f_m.into(), f_red.into()], E::ONE);
         #[allow(deprecated)]
         let (proof, state) = IOPProverState::<E>::prove_parallel(vp, self.transcript);
 
@@ -379,7 +379,7 @@ where
 
         // Construct the virtual polynomial and run the sumcheck prover
         let mut vp = VirtualPolynomial::<E>::new(f_m.num_vars);
-        vp.add_mle_list(vec![f_m.clone().into(), f_red.clone().into()], E::ONE);
+        vp.add_mle_list(vec![f_m.into(), f_red.into()], E::ONE);
         #[allow(deprecated)]
         let (proof, state) = IOPProverState::<E>::prove_parallel(vp, self.transcript);
 
@@ -436,6 +436,8 @@ where
             .collect_vec();
 
         let mut claims_by_layer: HashMap<NodeId, Vec<Claim<E>>> = HashMap::new();
+        let mut fanout_proofs: HashMap<NodeId, super::fanout::FanoutReductionProof<E>> =
+            HashMap::new();
         for (node_id, ctx) in self.ctx.steps_info.to_backward_iterator() {
             let InferenceStep {
                 op: node_operation,
@@ -447,13 +449,51 @@ where
                 "Proving node with id {node_id}: {:?}",
                 node_operation.describe()
             );
-            let claims_for_prove = ctx.claims_for_node(&claims_by_layer, &out_claims)?;
+
+            // Collect output claims, handling fan-out via reduction
+            let owned_claims: Vec<Claim<E>> = if ctx.has_fanout() {
+                let multi_claims =
+                    ctx.collect_output_claims(&claims_by_layer, &out_claims)?;
+                let mut reduced = Vec::new();
+                for (output_idx, claims) in multi_claims.into_iter().enumerate() {
+                    if claims.len() == 1 {
+                        reduced.push(claims[0].clone());
+                    } else {
+                        // Fan-out: reduce two claims using univariate interpolation
+                        assert_eq!(
+                            claims.len(),
+                            2,
+                            "Fan-out > 2 not yet supported (node {node_id})"
+                        );
+                        let output_tensor = &step_data.outputs.outputs()[output_idx];
+                        let poly_evals = output_tensor.get_data();
+
+                        let (reduced_claim, proof) =
+                            super::fanout::reduce_two_claims_prover(
+                                claims[0],
+                                claims[1],
+                                poly_evals,
+                                self.transcript,
+                            );
+                        fanout_proofs.insert(node_id, proof);
+                        reduced.push(reduced_claim);
+                    }
+                }
+                reduced
+            } else {
+                ctx.claims_for_node(&claims_by_layer, &out_claims)?
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            };
+
+            let claims_refs: Vec<&Claim<E>> = owned_claims.iter().collect();
             let claims = if node_operation.is_provable() {
-                node_operation.prove(node_id, &ctx.ctx, claims_for_prove, step_data, &mut self)?
+                node_operation.prove(node_id, &ctx.ctx, claims_refs, step_data, &mut self)?
             } else {
                 // we only propagate the claims, without changing them, as a non-provable layer
                 // shouldn't change the input values
-                claims_for_prove.into_iter().cloned().collect()
+                owned_claims
             };
             claims_by_layer.insert(node_id, claims);
         }
@@ -476,6 +516,7 @@ where
             steps: self.proofs,
             table_proofs: self.table_proofs,
             commit: commit_proof,
+            fanout_proofs,
         };
 
         let span = metrics.to_span();

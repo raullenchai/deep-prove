@@ -242,7 +242,9 @@ pub(crate) fn pad_conv(
         "Filter dimensions in convolution have to be smaller than input dimensions",
     );
 
-    let new_conv = new_conv_good.into_padded_and_ffted(&sd.input_shape_og);
+    // Use input_shape_padded (not og) because that's the actual tensor size at runtime.
+    // Using og causes n_x/nw mismatch when og rounds to a different power-of-2 than padded.
+    let new_conv = new_conv_good.into_padded_and_ffted(&sd.input_shape_padded);
     let output_shape: Shape = safe_conv2d_shape(&sd.input_shape_padded, &weight_shape)?;
     sd.input_shape_padded = output_shape.next_power_of_two();
     Ok(new_conv)

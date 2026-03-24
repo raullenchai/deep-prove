@@ -435,7 +435,7 @@ impl Convolution<Element> {
         let f_red = w_red.into_mle();
 
         let mut vp = VirtualPolynomial::<E>::new(f_m.num_vars);
-        vp.add_mle_list(vec![f_m.clone().into(), f_red.clone().into()], E::ONE);
+        vp.add_mle_list(vec![f_m.into(), f_red.into()], E::ONE);
         #[allow(deprecated)]
         let (proof, state) = IOPProverState::<E>::prove_parallel(vp, prover.transcript);
 
@@ -742,6 +742,10 @@ impl Convolution<Element> {
             &conv_after_bias,
             &clearing_tensor,
         );
+        // Free conv_after_bias and clearing_tensor early — they are no longer needed
+        // and can be large (n_x² × k_w field elements each)
+        drop(conv_after_bias);
+        drop(clearing_tensor);
         // since v1 is the non cleared tensor, this is what the rest of the convolution proving expects
         let last_claim = Claim::new(
             clearing_proof.random_point().to_vec(),
@@ -874,33 +878,32 @@ impl Convolution<Element> {
         // After computing w_reduced, observe that y = \sum_{k \in [n_x^2]} sum_{j \in [k_x]} beta2[k]*x[j][k]*w_reduced[j][k]
         // This is a cubic sumcheck where v1 = [x[0][0],...,x[k_x][n_x^2]], v2 = [w_reduced[0][0],...,w_reduced[k_x][n_x^2]]
         // and v3 = [beta2,..(k_x times)..,beta2]. So, first initialize v3 and then invoke the cubic sumceck.
-        let mut aggregated_filter =
-            vec![vec![E::ZERO; self.filter.real_nw() * self.filter.real_nw()]; self.filter.kx()];
         let filter_size = self.filter.real_nw() * self.filter.real_nw();
-        // Compute aggregated_filter using iterators
-        // TO DO: PARALLELIZE
-        (0..self.filter.kx()).for_each(|i| {
-            (0..self.filter.kw()).for_each(|j| {
-                aggregated_filter[i]
-                    .iter_mut()
-                    .enumerate()
-                    .for_each(|(k, v)| {
+        // Compute aggregated_filter in parallel across input channels
+        let aggregated_filter: Vec<Vec<E>> = (0..self.filter.kx())
+            .into_par_iter()
+            .map(|i| {
+                let mut agg = vec![E::ZERO; filter_size];
+                for j in 0..self.filter.kw() {
+                    for k in 0..filter_size {
                         let index = j * self.filter.kx() * filter_size + i * filter_size + k;
                         let v_field: E = self.filter.data[index].to_field();
-                        *v += beta1[j] * v_field;
-                    });
-            });
+                        agg[k] += beta1[j] * v_field;
+                    }
+                }
 
-            aggregated_filter[i] = index_wf(
-                &aggregated_filter[i],
-                self.filter.real_nw(),
-                self.filter.nw(),
-                2 * self.filter.nw() * self.filter.nw(),
-            )
-            .collect::<Vec<E>>();
+                let mut agg_indexed = index_wf(
+                    &agg,
+                    self.filter.real_nw(),
+                    self.filter.nw(),
+                    2 * self.filter.nw() * self.filter.nw(),
+                )
+                .collect::<Vec<E>>();
 
-            fft(&mut aggregated_filter[i], false);
-        });
+                fft(&mut agg_indexed, false);
+                agg_indexed
+            })
+            .collect();
 
         // We need to fix the high variables in place for the filter at r1.
         let f1 = aggregated_filter
@@ -920,7 +923,7 @@ impl Convolution<Element> {
 
         let mut vp = VirtualPolynomial::<E>::new(f1.num_vars);
         vp.add_mle_list(
-            vec![f1.clone().into(), f2.clone().into(), f3.clone().into()],
+            vec![f1.into(), f2.into(), f3.into()],
             E::ONE,
         );
         #[allow(deprecated)]

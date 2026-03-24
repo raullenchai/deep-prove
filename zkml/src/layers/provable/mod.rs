@@ -232,6 +232,53 @@ where
     /// Requires the input claims for the nodes of the model using the
     /// outputs of the current node, and the claims of the output
     /// tensors of the model
+    /// Collect output claims for this node. For outputs with fan-out > 1,
+    /// returns all claims grouped by output wire.
+    ///
+    /// Returns: Vec of (Vec of claims per output wire).
+    /// For no fan-out, each inner Vec has exactly 1 element.
+    /// For fan-out, inner Vec has multiple elements that need reduction.
+    pub(crate) fn collect_output_claims<'a, 'b>(
+        &self,
+        claims_by_node: &'a HashMap<NodeId, Vec<Claim<E>>>,
+        output_claims: &'b [Claim<E>],
+    ) -> Result<Vec<Vec<&'a Claim<E>>>>
+    where
+        'b: 'a,
+    {
+        self.outputs.iter().map(|out| {
+            assert!(!out.edges.is_empty(), "Output wire has no edges");
+            out.edges.iter().map(|edge| {
+                Ok(if let Some(id) = &edge.node {
+                    let claims_for_node = claims_by_node.get(id).ok_or(
+                        anyhow!("No claims found for layer {}", id)
+                    )?;
+                    ensure!(edge.index < claims_for_node.len(),
+                        "Not enough claims found for node {}: required claim for input {}, but {} claims found",
+                        id,
+                        edge.index,
+                        claims_for_node.len()
+                    );
+                    &claims_for_node[edge.index]
+                } else {
+                    ensure!(edge.index < output_claims.len(),
+                     "Required claim for output {} of the model, but only {} output claims found",
+                     edge.index,
+                     output_claims.len(),
+                    );
+                    &output_claims[edge.index]
+                })
+            }).collect::<Result<Vec<_>>>()
+        }).collect()
+    }
+
+    /// Check if any output wire has fan-out > 1
+    pub(crate) fn has_fanout(&self) -> bool {
+        self.outputs.iter().any(|out| out.edges.len() > 1)
+    }
+
+    /// Legacy: collect exactly one claim per output wire.
+    /// Panics if any output has fan-out > 1.
     pub(crate) fn claims_for_node<'a, 'b>(
         &self,
         claims_by_node: &'a HashMap<NodeId, Vec<Claim<E>>>,
@@ -240,32 +287,10 @@ where
     where
         'b: 'a,
     {
-        self.outputs.iter().map(|out| {
-            // For now, we support in proving only one edge per output wire,
-            // as if an output is used as input in different nodes, we need
-            // to batch claims about the same polynomial. ToDo: batch claims
-            assert_eq!(out.edges.len(), 1);
-            let edge = &out.edges[0];
-            Ok(if let Some(id) = &edge.node {
-                let claims_for_node = claims_by_node.get(id).ok_or(
-                    anyhow!("No claims found for layer {}", id)
-                )?;
-                ensure!(edge.index < claims_for_node.len(),
-                    "Not enough claims found for node {}: required claim for input {}, but {} claims found",
-                    id,
-                    edge.index,
-                    claims_for_node.len()
-                );
-                &claims_for_node[edge.index]
-            } else {
-                // it's an output node, so we use directly the claim for the corresponding output
-                ensure!(edge.index < output_claims.len(),
-                 "Required claim for output {} of the model, but only {} output claims found",
-                 edge.index,
-                 output_claims.len(),
-                );
-                &output_claims[edge.index]
-            })
+        let multi = self.collect_output_claims(claims_by_node, output_claims)?;
+        multi.into_iter().map(|claims| {
+            assert_eq!(claims.len(), 1, "Fan-out detected but claims_for_node called. Use collect_output_claims + reduction instead.");
+            Ok(claims.into_iter().next().unwrap())
         }).collect()
     }
 
@@ -646,6 +671,8 @@ where
             LayerCtx::ConcatMatMul(ctx) => ctx.output_shapes(input_shapes, padding_mode),
             LayerCtx::Positional(ctx) => ctx.output_shapes(input_shapes, padding_mode),
             LayerCtx::Add(ctx) => ctx.output_shapes(input_shapes, padding_mode),
+            LayerCtx::Concat(ctx) => ctx.output_shapes(input_shapes, padding_mode),
+            LayerCtx::Upsample(ctx) => ctx.output_shapes(input_shapes, padding_mode),
             LayerCtx::LayerNorm(ctx) => ctx.output_shapes(input_shapes, padding_mode),
             LayerCtx::Softmax(softmax_ctx) => softmax_ctx.output_shapes(input_shapes, padding_mode),
             LayerCtx::Logits(ctx) => ctx.output_shapes(input_shapes, padding_mode),
@@ -673,6 +700,8 @@ where
             LayerCtx::ConcatMatMul(ctx) => ctx.num_outputs(num_inputs),
             LayerCtx::Positional(ctx) => ctx.num_outputs(num_inputs),
             LayerCtx::Add(ctx) => ctx.num_outputs(num_inputs),
+            LayerCtx::Concat(ctx) => ctx.num_outputs(num_inputs),
+            LayerCtx::Upsample(ctx) => ctx.num_outputs(num_inputs),
             LayerCtx::LayerNorm(ctx) => ctx.num_outputs(num_inputs),
             LayerCtx::Softmax(softmax_ctx) => softmax_ctx.num_outputs(num_inputs),
             LayerCtx::Logits(ctx) => ctx.num_outputs(num_inputs),
@@ -695,6 +724,8 @@ where
             LayerCtx::Mha(mha_ctx) => mha_ctx.describe(),
             LayerCtx::ConcatMatMul(ctx) => ctx.describe(),
             LayerCtx::Add(ctx) => ctx.describe(),
+            LayerCtx::Concat(ctx) => ctx.describe(),
+            LayerCtx::Upsample(ctx) => ctx.describe(),
             LayerCtx::Positional(ctx) => ctx.describe(),
             LayerCtx::LayerNorm(ctx) => ctx.describe(),
             LayerCtx::Softmax(softmax_ctx) => softmax_ctx.describe(),
@@ -720,6 +751,8 @@ where
             LayerCtx::Activation(activation_ctx) => activation_ctx.is_provable(),
             LayerCtx::Positional(ctx) => ctx.is_provable(),
             LayerCtx::Add(ctx) => ctx.is_provable(),
+            LayerCtx::Concat(ctx) => ctx.is_provable(),
+            LayerCtx::Upsample(ctx) => ctx.is_provable(),
             LayerCtx::LayerNorm(ctx) => ctx.is_provable(),
             LayerCtx::Softmax(softmax_ctx) => softmax_ctx.is_provable(),
             LayerCtx::Logits(ctx) => ctx.is_provable(),
@@ -785,6 +818,12 @@ where
                 pos_ctx.verify(proof, last_claims, verifier, shape_step)
             }
             (LayerCtx::Add(ctx), LayerProof::Add(proof)) => {
+                ctx.verify(proof, last_claims, verifier, shape_step)
+            }
+            (LayerCtx::Concat(ctx), LayerProof::Concat(proof)) => {
+                ctx.verify(proof, last_claims, verifier, shape_step)
+            }
+            (LayerCtx::Upsample(ctx), LayerProof::Upsample(proof)) => {
                 ctx.verify(proof, last_claims, verifier, shape_step)
             }
             (LayerCtx::Logits(ctx), LayerProof::Logits(proof)) => {
@@ -870,6 +909,16 @@ where
                 transcript,
                 outputs,
             ),
+            LayerCtx::Concat(ctx) => compute_model_output_claims::<_, PCS, _, _>(
+                &NonProvableVerifierCtx(ctx),
+                transcript,
+                outputs,
+            ),
+            LayerCtx::Upsample(ctx) => compute_model_output_claims::<_, PCS, _, _>(
+                &NonProvableVerifierCtx(ctx),
+                transcript,
+                outputs,
+            ),
             LayerCtx::Reshape(reshape_ctx) => compute_model_output_claims::<_, PCS, _, _>(
                 &NonProvableVerifierCtx(reshape_ctx),
                 transcript,
@@ -913,6 +962,8 @@ where
             LayerCtx::Logits(ctx) => verify_input_claim::<E, PCS, _, _>(ctx, inputs, claims),
             LayerCtx::Embeddings(ctx) => verify_input_claim::<E, PCS, _, _>(ctx, inputs, claims),
             LayerCtx::Add(ctx) => verify_input_claim::<E, PCS, _, _>(ctx, inputs, claims),
+            LayerCtx::Concat(ctx) => verify_input_claim::<E, PCS, _, _>(ctx, inputs, claims),
+            LayerCtx::Upsample(ctx) => verify_input_claim::<E, PCS, _, _>(ctx, inputs, claims),
             LayerCtx::Positional(ctx) => verify_input_claim::<E, PCS, _, _>(ctx, inputs, claims),
             LayerCtx::Reshape(ctx) => {
                 verify_input_claim::<E, PCS, _, _>(&NonProvableVerifierCtx(ctx), inputs, claims)

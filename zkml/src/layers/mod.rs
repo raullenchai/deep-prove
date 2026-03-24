@@ -1,6 +1,8 @@
 pub mod activation;
 pub mod add;
+pub mod concat;
 pub mod concat_matmul;
+pub mod upsample;
 pub mod convolution;
 pub mod dense;
 pub mod flatten;
@@ -35,6 +37,8 @@ use crate::{
     layers::{
         activation::{Activation, ActivationProof},
         add::{Add, AddCtx, AddProof},
+        concat::{Concat, ConcatCtx, ConcatProof},
+        upsample::{Upsample, UpsampleCtx, UpsampleProof},
         concat_matmul::{ConcatMatMul, ConcatMatMulCtx, ConcatMatMulProof},
         convolution::Convolution,
         dense::Dense,
@@ -85,6 +89,8 @@ pub enum Layer<T> {
     LayerNorm(LayerNorm<T>),
     Softmax(Softmax<T>),
     Add(Add<T>),
+    Concat(Concat<T>),
+    Upsample(Upsample<T>),
     Reshape(Reshape),
     Embeddings(Embeddings<T>),
     Positional(Positional<T>),
@@ -116,6 +122,8 @@ where
     LayerNorm(LayerNormCtx),
     Flatten,
     Add(AddCtx),
+    Concat(ConcatCtx),
+    Upsample(UpsampleCtx),
     Softmax(SoftmaxCtx),
     Reshape(ReshapeCtx),
     Embeddings(EmbeddingsCtx<E>),
@@ -141,6 +149,8 @@ where
     Mha(MhaProof<E, PCS>),
     ConcatMatMul(ConcatMatMulProof<E>),
     Add(AddProof<E>),
+    Concat(ConcatProof<E>),
+    Upsample(UpsampleProof),
     LayerNorm(LayerNormProof<E, PCS>),
     Softmax(SoftmaxProof<E, PCS>),
     Embeddings(EmbeddingsProof<E>),
@@ -167,6 +177,8 @@ impl<T> Layer<T> {
             Layer::LayerNorm(_) => "layer-norm",
             Layer::Softmax(_) => "softmax",
             Layer::Add(_) => "add",
+            Layer::Concat(_) => "concat",
+            Layer::Upsample(_) => "upsample",
             Layer::Reshape(_) => "reshape",
             Layer::Embeddings(_) => "embeddings",
             Layer::Positional(_) => "positional",
@@ -190,6 +202,8 @@ where
             Self::LayerNorm(_) => "LayerNorm".to_string(),
             Self::Softmax(_) => "Softmax".to_string(),
             Self::Add(_) => "Add".to_string(),
+            Self::Concat(_) => "Concat".to_string(),
+            Self::Upsample(_) => "Upsample".to_string(),
             Self::Logits(_) => "Logits".to_string(),
             Self::Reshape(_) => "Reshape".to_string(),
             Self::Positional(_) => "Positional".to_string(),
@@ -292,6 +306,8 @@ impl<N: Number> OpInfo for Layer<N> {
             }
             Layer::QKV(qkv) => qkv.output_shapes(input_shapes, padding_mode),
             Layer::Add(add) => add.output_shapes(input_shapes, padding_mode),
+            Layer::Concat(concat) => concat.output_shapes(input_shapes, padding_mode),
+            Layer::Upsample(upsample) => upsample.output_shapes(input_shapes, padding_mode),
             Layer::Logits(logits) => logits.output_shapes(input_shapes, padding_mode),
             Layer::Positional(positional) => positional.output_shapes(input_shapes, padding_mode),
             Layer::LayerNorm(layernorm) => layernorm.output_shapes(input_shapes, padding_mode),
@@ -319,6 +335,8 @@ impl<N: Number> OpInfo for Layer<N> {
             Layer::LayerNorm(layernorm) => layernorm.num_outputs(num_inputs),
             Layer::Softmax(softmax) => softmax.num_outputs(num_inputs),
             Layer::Add(add) => add.num_outputs(num_inputs),
+            Layer::Concat(concat) => concat.num_outputs(num_inputs),
+            Layer::Upsample(upsample) => upsample.num_outputs(num_inputs),
             Layer::Logits(logits) => logits.num_outputs(num_inputs),
             Layer::Reshape(reshape) => reshape.num_outputs(num_inputs),
             Layer::Positional(positional) => positional.num_outputs(num_inputs),
@@ -342,6 +360,8 @@ impl<N: Number> OpInfo for Layer<N> {
             Layer::LayerNorm(layernorm) => layernorm.describe(),
             Layer::Softmax(softmax) => softmax.describe(),
             Layer::Add(add) => add.describe(),
+            Layer::Concat(concat) => concat.describe(),
+            Layer::Upsample(upsample) => upsample.describe(),
             Layer::Logits(logits) => logits.describe(),
             Layer::Positional(positional) => positional.describe(),
             Layer::Reshape(reshape) => reshape.describe(),
@@ -366,6 +386,8 @@ impl<N: Number> OpInfo for Layer<N> {
             Layer::Softmax(softmax) => softmax.is_provable(),
             Layer::Positional(positional) => positional.is_provable(),
             Layer::Add(add) => add.is_provable(),
+            Layer::Concat(concat) => concat.is_provable(),
+            Layer::Upsample(upsample) => upsample.is_provable(),
             Layer::Logits(logits) => logits.is_provable(),
             Layer::Reshape(reshape) => reshape.is_provable(),
             Layer::Embeddings(embeddings) => embeddings.is_provable(),
@@ -396,6 +418,8 @@ impl Evaluate<f32> for Layer<f32> {
             Layer::LayerNorm(layernorm) => layernorm.evaluate(inputs, unpadded_input_shapes),
             Layer::Softmax(softmax) => softmax.evaluate(inputs, unpadded_input_shapes),
             Layer::Add(add) => add.evaluate(inputs, unpadded_input_shapes),
+            Layer::Concat(concat) => concat.evaluate(inputs, unpadded_input_shapes),
+            Layer::Upsample(upsample) => upsample.evaluate(inputs, unpadded_input_shapes),
             Layer::Logits(logits) => logits.evaluate(inputs, unpadded_input_shapes),
             Layer::Positional(positional) => positional.evaluate(inputs, unpadded_input_shapes),
             Layer::Reshape(reshape) => reshape.evaluate(inputs, unpadded_input_shapes),
@@ -429,6 +453,8 @@ impl Evaluate<Element> for Layer<Element> {
             Layer::LayerNorm(layernorm) => layernorm.evaluate(inputs, unpadded_input_shapes),
             Layer::Softmax(softmax) => softmax.evaluate(inputs, unpadded_input_shapes),
             Layer::Add(add) => add.evaluate(inputs, unpadded_input_shapes),
+            Layer::Concat(concat) => concat.evaluate(inputs, unpadded_input_shapes),
+            Layer::Upsample(upsample) => upsample.evaluate(inputs, unpadded_input_shapes),
             Layer::Logits(logits) => logits.evaluate(inputs, unpadded_input_shapes),
             Layer::Positional(positional) => positional.evaluate(inputs, unpadded_input_shapes),
             Layer::Embeddings(embeddings) => embeddings.evaluate(inputs, unpadded_input_shapes),
@@ -467,6 +493,8 @@ where
             Layer::Mha(mha) => mha.step_info(id, aux),
             Layer::ConcatMatMul(concat_matmul) => concat_matmul.step_info(id, aux),
             Layer::Add(add) => add.step_info(id, aux),
+            Layer::Concat(concat) => concat.step_info(id, aux),
+            Layer::Upsample(upsample) => upsample.step_info(id, aux),
             Layer::LayerNorm(layernorm) => layernorm.step_info(id, aux),
             Layer::Softmax(softmax) => softmax.step_info(id, aux),
             Layer::Logits(logits) => logits.step_info(id, aux),
@@ -496,6 +524,8 @@ impl PadOp for Layer<Element> {
             Layer::Mha(mha) => Layer::Mha(mha.pad_node(si)?),
             Layer::ConcatMatMul(concat_matmul) => Layer::ConcatMatMul(concat_matmul.pad_node(si)?),
             Layer::Add(add) => Layer::Add(add.pad_node(si)?),
+            Layer::Concat(concat) => Layer::Concat(concat.pad_node(si)?),
+            Layer::Upsample(upsample) => Layer::Upsample(upsample.pad_node(si)?),
             Layer::LayerNorm(layernorm) => Layer::LayerNorm(layernorm.pad_node(si)?),
             Layer::Softmax(softmax) => Layer::Softmax(softmax.pad_node(si)?),
             Layer::Logits(logits) => Layer::Logits(logits.pad_node(si)?),
@@ -558,6 +588,12 @@ where
             (Layer::Add(add), LayerCtx::Add(info)) => {
                 add.prove(node_id, info, last_claims, step_data, prover)
             }
+            (Layer::Concat(concat), LayerCtx::Concat(info)) => {
+                concat.prove(node_id, info, last_claims, step_data, prover)
+            }
+            (Layer::Upsample(upsample), LayerCtx::Upsample(info)) => {
+                upsample.prove(node_id, info, last_claims, step_data, prover)
+            }
             (Layer::Logits(logits), LayerCtx::Logits(info)) => {
                 logits.prove(node_id, info, last_claims, step_data, prover)
             }
@@ -608,6 +644,8 @@ where
                 concat_matmul.gen_lookup_witness(id, ctx, step_data)
             }
             Layer::Add(add) => add.gen_lookup_witness(id, ctx, step_data),
+            Layer::Concat(concat) => concat.gen_lookup_witness(id, ctx, step_data),
+            Layer::Upsample(upsample) => upsample.gen_lookup_witness(id, ctx, step_data),
             Layer::Softmax(softmax) => softmax.gen_lookup_witness(id, ctx, step_data),
             Layer::Logits(logits) => logits.gen_lookup_witness(id, ctx, step_data),
             Layer::LayerNorm(layernorm) => layernorm.gen_lookup_witness(id, ctx, step_data),
@@ -697,6 +735,14 @@ impl QuantizeOp for Layer<f32> {
                 QuantizeOutput::new(Layer::Add(output.quantized_op), output.output_scalings)
                     .maybe_requants(output.requant_layer)
             }
+            Layer::Concat(concat) => {
+                let output = concat.quantize_op::<S>(data, node_id, input_scaling)?;
+                QuantizeOutput::new(Layer::Concat(output.quantized_op), output.output_scalings)
+            }
+            Layer::Upsample(upsample) => {
+                let output = upsample.quantize_op::<S>(data, node_id, input_scaling)?;
+                QuantizeOutput::new(Layer::Upsample(output.quantized_op), output.output_scalings)
+            }
             Layer::Logits(logits) => {
                 let output = logits.quantize_op::<S>(data, node_id, input_scaling)?;
                 QuantizeOutput::new(Layer::Logits(output.quantized_op), output.output_scalings)
@@ -767,6 +813,8 @@ where
             Self::Logits(_) => "Logits".to_string(),
             Self::Positional(_) => "Positional".to_string(),
             Self::Add(_) => "Add".to_string(),
+            Self::Concat(_) => "Concat".to_string(),
+            Self::Upsample(_) => "Upsample".to_string(),
             Self::Embeddings(_) => "Embeddings".to_string(),
             Self::Convolution(_) => "Convolution".to_string(),
             Self::Activation(_) => "Activation".to_string(),
@@ -784,6 +832,8 @@ where
             LayerProof::Mha(proof) => Some(proof.get_lookup_data()),
             LayerProof::ConcatMatMul(..) => None,
             LayerProof::Add(_) => None,
+            LayerProof::Concat(_) => None,
+            LayerProof::Upsample(_) => None,
             LayerProof::LayerNorm(proof) => Some(proof.get_lookup_data()),
             LayerProof::Softmax(proof) => Some(proof.get_lookup_data()),
             LayerProof::Logits(proof) => Some(proof.get_lookup_data()),

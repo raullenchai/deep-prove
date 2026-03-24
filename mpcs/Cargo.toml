@@ -44,6 +44,7 @@ parallel = ["dep:rayon"]
 print-trace = ["ark-std/print-trace"]
 blake = []
 sanity-check = []
+high-memory = []
 
 [[bench]]
 harness = false

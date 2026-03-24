@@ -99,7 +99,7 @@ fn load_proto_from_path(path: &str) -> Result<ModelProto> {
         .map_err(|e| Error::msg(format!("Failed to load model: {e:?}")))
 }
 // Supported operators
-const ACTIVATION: [&str; 2] = ["Relu", "Sigmoid"];
+const ACTIVATION: [&str; 3] = ["Relu", "LeakyRelu", "Sigmoid"];
 const CONVOLUTION: [&str; 1] = ["Conv"];
 const DOWNSAMPLING: [&str; 1] = ["MaxPool"];
 const LINEAR_ALG: [&str; 2] = ["Gemm", "MatMul"];
